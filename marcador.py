@@ -1,3 +1,4 @@
+import argparse
 import math
 from collections import defaultdict
 import pulp
@@ -10,13 +11,11 @@ INPUT_PCAP = "captura_original.pcap"
 OUTPUT_PCAP = "trafego_marcado.pcap"
 
 CAPACIDADE_NOMINAL_MBPS = 100.0  # Capacidade B de cada switch (100%)
-DURACAO_TOTAL_SEG = 600          # Horizonte mínimo de tempo (10 minutos)
+DURACAO_PADRAO_SEG = 600         # Duração padrão do experimento (10 minutos), igual ao -t da topologia
 
 # Janela de degradação, como fração da duração (mesma do customs.py)
 INICIO_DEGRADACAO_FRAC = 0.5
 FIM_DEGRADACAO_FRAC = 0.7
-INICIO_DEGRADACAO_SEG = int(DURACAO_TOTAL_SEG * INICIO_DEGRADACAO_FRAC)
-FIM_DEGRADACAO_SEG = int(DURACAO_TOTAL_SEG * FIM_DEGRADACAO_FRAC)
 
 # Valores DSCP (6 bits superiores do byte ToS no cabeçalho IPv4)
 # Atenção: No OpenFlow/OVS (nw_tos), o valor é deslocado 2 bits à esquerda:
@@ -29,16 +28,18 @@ W1 = 100.0
 W2 = 1.0
 
 
-def obter_fator_capacidade(t: int) -> tuple[float, float]:
+def obter_fator_capacidade(t: int, duracao: int) -> tuple[float, float]:
     """
     Retorna (alpha_cima, alpha_baixo) para o intervalo de 1 segundo indexado por t.
     Mapeamento temporal sincronizado com o início do tcpreplay (rel_t = 0.0s),
-    com DURACAO_TOTAL_SEG = 600:
+    com duracao = 600:
       - t in [1, 300]   -> 0 min <= rel_t < 5 min  (100% / 100%)
       - t in [301, 420] -> 5 min <= rel_t < 7 min  (30%  / 90%)
       - t in [421, 600] -> 7 min <= rel_t <= 10 min (100% / 100%)
     """
-    if INICIO_DEGRADACAO_SEG < t <= FIM_DEGRADACAO_SEG:
+    inicio = int(duracao * INICIO_DEGRADACAO_FRAC)
+    fim = int(duracao * FIM_DEGRADACAO_FRAC)
+    if inicio < t <= fim:
         return 0.30, 0.90
     return 1.00, 1.00
 
@@ -62,7 +63,7 @@ def extrair_5_tupla(pkt) -> tuple:
 # ==============================================================================
 # 2. LEITURA DO .PCAP E EXTRAÇÃO DA MATRIZ DE DEMANDA d_{k,t}
 # ==============================================================================
-def carregar_demandas(pcap_path: str):
+def carregar_demandas(pcap_path: str, duracao: int):
     pacotes = rdpcap(pcap_path)
     if not pacotes:
         raise ValueError(f"O arquivo {pcap_path} está vazio.")
@@ -70,7 +71,7 @@ def carregar_demandas(pcap_path: str):
     t0 = float(pacotes[0].time)
     bytes_por_fluxo_t = defaultdict(int)
     fluxos_unicos = set()
-    max_t = DURACAO_TOTAL_SEG
+    max_t = duracao
 
     for pkt in pacotes:
         if not pkt.haslayer(IP):
@@ -101,14 +102,14 @@ def carregar_demandas(pcap_path: str):
 # ==============================================================================
 # 3. MODELAGEM E RESOLUÇÃO DO MCFP INTEIRO (MILP) VIA PULP
 # ==============================================================================
-def resolver_mcfp(lista_fluxos: list, T: list[int], demanda_mbps: dict):
+def resolver_mcfp(lista_fluxos: list, T: list[int], demanda_mbps: dict, duracao: int):
     K = list(range(len(lista_fluxos)))
     C = [1, 2]  # 1: Switch de Cima, 2: Switch de Baixo
 
     # Calcula capacidades efetivas C_{c,t} = alpha_{c,t} * B
     cap_efetiva = {}
     for t in T:
-        alpha_cima, alpha_baixo = obter_fator_capacidade(t)
+        alpha_cima, alpha_baixo = obter_fator_capacidade(t, duracao)
         cap_efetiva[(1, t)] = alpha_cima * CAPACIDADE_NOMINAL_MBPS
         cap_efetiva[(2, t)] = alpha_baixo * CAPACIDADE_NOMINAL_MBPS
 
@@ -116,12 +117,12 @@ def resolver_mcfp(lista_fluxos: list, T: list[int], demanda_mbps: dict):
     modelo = pulp.LpProblem("MCFP_Otimizacao_Rede_Diamante", pulp.LpMinimize)
 
     # Variáveis de decisão
-    x = pulp.LpVariable.dicts(
-        "x", ((k, c, t) for k in K for c in C for t in T), cat=pulp.LpBinary
+    x = modelo.add_variable_dicts(
+        "x", [(k, c, t) for k in K for c in C for t in T], cat=pulp.LpBinary
     )
-    U_max = pulp.LpVariable("U_max", lowBound=0.0, cat=pulp.LpContinuous)
-    z = pulp.LpVariable.dicts(
-        "z", ((k, t) for k in K for t in T[:-1]), lowBound=0.0, cat=pulp.LpContinuous
+    U_max = modelo.add_variable("U_max", lowBound=0.0, cat=pulp.LpContinuous)
+    z = modelo.add_variable_dicts(
+        "z", [(k, t) for k in K for t in T[:-1]], lowBound=0.0, cat=pulp.LpContinuous
     )
 
     # Função Objetivo: min W1 * U_max + W2 * sum(z_{k,t})
@@ -161,9 +162,11 @@ def resolver_mcfp(lista_fluxos: list, T: list[int], demanda_mbps: dict):
                 f"Jitter_Neg_{k}_t{t}",
             )
 
-    # Resolve usando o solver CBC embutido no PuLP
-    status = modelo.solve(pulp.PULP_CBC_CMD(msg=False))
-    print(f"Status do Solver MILP: {pulp.LpStatus[status]}")
+    # Resolve com o HiGHS (pacote highspy; o PuLP 4 não traz mais o CBC embutido)
+    status = modelo.solve(pulp.HiGHS(msg=False)).status
+    print(f"Status do Solver MILP: {status.name}")
+    if status != pulp.LpSolveStatus.Optimal:
+        raise RuntimeError(f"O solver não encontrou solução ótima ({status.name}).")
     u_val = pulp.value(U_max)
     print(f"Utilização Máxima (U_max): {u_val * 100:.2f}%")
     if u_val > 1.0:
@@ -230,7 +233,16 @@ def gerar_pcap_marcado(pacotes, t0: float, tabela_rotas: dict, output_path: str)
 
 
 if __name__ == "__main__":
-    pacotes, t0, fluxos, T, demandas = carregar_demandas(INPUT_PCAP)
+    parser = argparse.ArgumentParser(description="Otimiza as rotas por fluxo e marca o pcap com DSCP")
+    parser.add_argument("-t", "--duracao", type=int, default=DURACAO_PADRAO_SEG,
+                        help="Duração do experimento em segundos (mesmo -t da topologia)")
+    parser.add_argument("-i", "--input", default=INPUT_PCAP, help="pcap capturado")
+    parser.add_argument("-o", "--output", default=OUTPUT_PCAP, help="pcap marcado de saída")
+    args = parser.parse_args()
+
+    pacotes, t0, fluxos, T, demandas = carregar_demandas(args.input, args.duracao)
     print(f"Total de pacotes lidos: {len(pacotes)} | Fluxos distintos (K): {len(fluxos)}")
-    rotas = resolver_mcfp(fluxos, T, demandas)
-    gerar_pcap_marcado(pacotes, t0, rotas, OUTPUT_PCAP)
+    if len(T) > args.duracao + 1:
+        print(f"AVISO: a captura tem {len(T)} s, mais que a duração informada ({args.duracao} s).")
+    rotas = resolver_mcfp(fluxos, T, demandas, args.duracao)
+    gerar_pcap_marcado(pacotes, t0, rotas, args.output)
