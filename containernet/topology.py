@@ -66,7 +66,7 @@ def post_init(nodes_dict):
 
 def parse_arguments():
     parser = argparse.ArgumentParser(description="Containernet Topology")
-    parser.add_argument('-t', '--time', type=int, default=60, help="Duration of monitoring")
+    parser.add_argument('-t', '--time', type=int, default=600, help="Duration of monitoring (s)")
     return parser.parse_args()
 
 def main():
