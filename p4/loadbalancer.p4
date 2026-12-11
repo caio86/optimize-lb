@@ -5,6 +5,7 @@
 const bit<16> TYPE_TELEMETRY = 0x1234;
 const bit<16> TYPE_IPV4      = 0x0800;
 const bit<8>  PROTO_TCP      = 6;
+const bit<8>  PROTO_UDP      = 17;
 
 // Mapeamento de portas do s1 (ajuste conforme seu Mininet)
 const bit<9> PORT_H1 = 1;
@@ -22,7 +23,7 @@ header ethernet_t {
     bit<16> etherType;
 }
 
-// Cabeçalho customizado (alinhado em múltiplos de 8 bits = 42 bytes)
+// Cabeçalho customizado (alinhado em múltiplos de 8 bits = 38 bytes)
 header telemetry_t {
     bit<64> h1_tx_ts;       // Timestamp de saída em h1
     bit<64> h2_rx_ts;       // Timestamp de chegada em h2 (preenchido no h2)
@@ -61,8 +62,17 @@ header tcp_t {
     bit<16> urgentPtr;
 }
 
+header udp_t {
+    bit<16> srcPort;
+    bit<16> dstPort;
+    bit<16> length;
+    bit<16> checksum;
+}
+
 struct metadata {
-    bit<1> ecmp_select;
+    bit<1>  ecmp_select;
+    bit<16> l4_srcPort;     // Portas L4 (TCP ou UDP) usadas no hash
+    bit<16> l4_dstPort;
 }
 
 struct headers {
@@ -70,6 +80,7 @@ struct headers {
     telemetry_t telemetry;
     ipv4_t      ipv4;
     tcp_t       tcp;
+    udp_t       udp;
 }
 
 /*************************************************************************
@@ -106,12 +117,22 @@ parser MyParser(packet_in packet,
         packet.extract(hdr.ipv4);
         transition select(hdr.ipv4.protocol) {
             PROTO_TCP: parse_tcp;
+            PROTO_UDP: parse_udp;
             default:   accept;
         }
     }
 
     state parse_tcp {
         packet.extract(hdr.tcp);
+        meta.l4_srcPort = hdr.tcp.srcPort;
+        meta.l4_dstPort = hdr.tcp.dstPort;
+        transition accept;
+    }
+
+    state parse_udp {
+        packet.extract(hdr.udp);
+        meta.l4_srcPort = hdr.udp.srcPort;
+        meta.l4_dstPort = hdr.udp.dstPort;
         transition accept;
     }
 }
@@ -143,7 +164,7 @@ control MyIngress(inout headers hdr,
         }
         // Tráfego de ida vindo de h1 -> balanceamento 50/50 entre s2 e s3
         else if (standard_metadata.ingress_port == PORT_H1) {
-            if (hdr.ipv4.isValid() && hdr.tcp.isValid()) {
+            if (hdr.ipv4.isValid() && (hdr.tcp.isValid() || hdr.udp.isValid())) {
                 // Hash da 5-tupla para manter pacotes do mesmo fluxo no mesmo caminho
                 hash(meta.ecmp_select,
                      HashAlgorithm.crc16,
@@ -151,8 +172,8 @@ control MyIngress(inout headers hdr,
                      { hdr.ipv4.srcAddr,
                        hdr.ipv4.dstAddr,
                        hdr.ipv4.protocol,
-                       hdr.tcp.srcPort,
-                       hdr.tcp.dstPort },
+                       meta.l4_srcPort,
+                       meta.l4_dstPort },
                      (bit<2>)2);
 
                 if (meta.ecmp_select == 0) {
@@ -161,7 +182,7 @@ control MyIngress(inout headers hdr,
                     standard_metadata.egress_spec = PORT_S3;
                 }
             } else {
-                // Pacotes não-TCP (ex: ARP) vão por s2 por padrão
+                // Pacotes não-TCP/UDP (ex: ARP) vão por s2 por padrão
                 standard_metadata.egress_spec = PORT_S2;
             }
         } else {
@@ -207,6 +228,7 @@ control MyDeparser(packet_out packet, in headers hdr) {
         packet.emit(hdr.telemetry);
         packet.emit(hdr.ipv4);
         packet.emit(hdr.tcp);
+        packet.emit(hdr.udp);
     }
 }
 
