@@ -12,9 +12,11 @@ OUTPUT_PCAP = "trafego_marcado.pcap"
 CAPACIDADE_NOMINAL_MBPS = 100.0  # Capacidade B de cada switch (100%)
 DURACAO_TOTAL_SEG = 600          # Horizonte mínimo de tempo (10 minutos)
 
-# Janela de degradação (mesma do customs.py): minutos 5 a 7
-INICIO_DEGRADACAO_SEG = 300
-FIM_DEGRADACAO_SEG = 420
+# Janela de degradação, como fração da duração (mesma do customs.py)
+INICIO_DEGRADACAO_FRAC = 0.5
+FIM_DEGRADACAO_FRAC = 0.7
+INICIO_DEGRADACAO_SEG = int(DURACAO_TOTAL_SEG * INICIO_DEGRADACAO_FRAC)
+FIM_DEGRADACAO_SEG = int(DURACAO_TOTAL_SEG * FIM_DEGRADACAO_FRAC)
 
 # Valores DSCP (6 bits superiores do byte ToS no cabeçalho IPv4)
 # Atenção: No OpenFlow/OVS (nw_tos), o valor é deslocado 2 bits à esquerda:
@@ -30,7 +32,8 @@ W2 = 1.0
 def obter_fator_capacidade(t: int) -> tuple[float, float]:
     """
     Retorna (alpha_cima, alpha_baixo) para o intervalo de 1 segundo indexado por t.
-    Mapeamento temporal sincronizado com o início do tcpreplay (rel_t = 0.0s):
+    Mapeamento temporal sincronizado com o início do tcpreplay (rel_t = 0.0s),
+    com DURACAO_TOTAL_SEG = 600:
       - t in [1, 300]   -> 0 min <= rel_t < 5 min  (100% / 100%)
       - t in [301, 420] -> 5 min <= rel_t < 7 min  (30%  / 90%)
       - t in [421, 600] -> 7 min <= rel_t <= 10 min (100% / 100%)

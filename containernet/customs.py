@@ -8,9 +8,10 @@ from mininet.log import info
 # (/tmp é o único volume compartilhado entre containers e host)
 RESULTS_DIR = "/tmp/optimise-lb"
 
-# Janela de degradação da rede: minutos 5 a 7
-INICIO_DEGRADACAO_SEG = 300
-FIM_DEGRADACAO_SEG = 420
+# Janela de degradação da rede, como fração da duração do experimento
+# (com 600 s: minutos 5 a 7)
+INICIO_DEGRADACAO_FRAC = 0.5
+FIM_DEGRADACAO_FRAC = 0.7
 
 def set_rate_mbps(node, mbps):
     """Limita a taxa de saída de todas as interfaces do nó (em Mbit/s) via tc tbf."""
@@ -61,17 +62,20 @@ def orchestrate(nodes_dict, duration):
     sleep(1)
     h1.cmd(f"iperf3 -c 10.0.0.2 -J -P 3 -u -b 32M -t {duration} --logfile {run_dir}/h1-iperf.json >> {run_dir}/iperf-err.log &")
 
-    sleep(INICIO_DEGRADACAO_SEG)
+    inicio_degradacao = int(duration * INICIO_DEGRADACAO_FRAC)
+    fim_degradacao = int(duration * FIM_DEGRADACAO_FRAC)
+
+    sleep(inicio_degradacao)
 
     set_rate_mbps(s2, 30)
     set_rate_mbps(s3, 90)
 
-    sleep(FIM_DEGRADACAO_SEG - INICIO_DEGRADACAO_SEG)
+    sleep(fim_degradacao - inicio_degradacao)
 
     set_rate_mbps(s2, 100)
     set_rate_mbps(s3, 100)
 
-    sleep(max(0, duration - FIM_DEGRADACAO_SEG))
+    sleep(duration - fim_degradacao)
 
     # Espera o cliente iperf terminar de escrever o JSON
     h1.cmd('while pgrep -x iperf3 > /dev/null; do sleep 1; done')
