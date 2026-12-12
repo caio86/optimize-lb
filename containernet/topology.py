@@ -38,13 +38,14 @@ def start_bmv2(node, p4_name, device_id, thrift_port, extra=""):
     json_output = f"{p4_name}.json"
 
     info(f'--> Compiling P4 for {node.name}...\n')
-    node.cmd(f'p4c --target bmv2 --arch v1model {p4_source}')
+    # SWITCH_ID identifica o switch nos registros INT (s2 e s3 compilam o mesmo programa)
+    node.cmd(f'p4c --target bmv2 --arch v1model -DSWITCH_ID={device_id} {p4_source}')
 
     interfaces = [i for i in node.intfNames() if i != 'lo']
 
-    # sobe as interfaces ANTES de iniciar o switch
+    # sobe as interfaces ANTES de iniciar o switch; MTU maior para caber o cabeçalho INT
     for intf in interfaces:
-        node.cmd(f'ip link set dev {intf} up')
+        node.cmd(f'ip link set dev {intf} mtu 9000 up')
 
     if_args = " ".join(f"-i {idx+1}@{intf}" for idx, intf in enumerate(interfaces))
     info(f'--> Starting simple_switch for {node.name}...\n')
