@@ -8,6 +8,10 @@ from mininet.cli import CLI
 from mininet.log import setLogLevel, info
 from customs import orchestrate
 
+# Log por pacote (--log-file/--log-flush) e pcaps por porta do simple_switch, para depuração.
+# Ligado, limita cada switch a ~3000 pps e causa perda de base no experimento (~8300 pps).
+BMV2_DEBUG = False
+
 
 def create_nodes(net):
     nodes_dict = {}
@@ -33,7 +37,7 @@ def create_links(net, nodes_dict):
     net.addLink(nodes_dict['s4'], nodes_dict['s3'], addr1='00:00:00:00:00:11', addr2='00:00:00:00:00:12')
     net.addLink(nodes_dict['s4'], nodes_dict['h2'], addr1='00:00:00:00:00:13', addr2='00:00:00:00:00:14')
 
-def start_bmv2(node, p4_name, device_id, thrift_port, extra=""):
+def start_bmv2(node, p4_name, device_id, thrift_port):
     p4_source = f"/tmp/compile/{p4_name}.p4"
     json_output = f"{p4_name}.json"
 
@@ -48,8 +52,9 @@ def start_bmv2(node, p4_name, device_id, thrift_port, extra=""):
         node.cmd(f'ip link set dev {intf} mtu 9000 up')
 
     if_args = " ".join(f"-i {idx+1}@{intf}" for idx, intf in enumerate(interfaces))
+    debug = f"--pcap /tmp --log-file /tmp/{node.name} --log-flush " if BMV2_DEBUG else ""
     info(f'--> Starting simple_switch for {node.name}...\n')
-    node.cmd(f'simple_switch {extra} --log-file /tmp/{node.name} --log-flush '
+    node.cmd(f'simple_switch {debug}'
              f'--device-id {device_id} --thrift-port {thrift_port} '
              f'{if_args} {json_output} &')
     sleep(2)  # dá tempo de o switch subir e anexar as portas
@@ -57,10 +62,10 @@ def start_bmv2(node, p4_name, device_id, thrift_port, extra=""):
 def post_init(nodes_dict):
     info('*** Compiling P4, starting simple_switch in BMv2 nodes and orchestrating via custom scripts\n')
     
-    start_bmv2(nodes_dict['s1'], 'loadbalancer', 1, 9091, extra="--pcap /tmp")
-    start_bmv2(nodes_dict['s2'], 'passthrough', 2, 9092, extra="--pcap /tmp")
-    start_bmv2(nodes_dict['s3'], 'passthrough', 3, 9093, extra="--pcap /tmp")
-    start_bmv2(nodes_dict['s4'], 'reflux', 4, 9094, extra="--pcap /tmp") 
+    start_bmv2(nodes_dict['s1'], 'loadbalancer', 1, 9091)
+    start_bmv2(nodes_dict['s2'], 'passthrough', 2, 9092)
+    start_bmv2(nodes_dict['s3'], 'passthrough', 3, 9093)
+    start_bmv2(nodes_dict['s4'], 'reflux', 4, 9094) 
 
     orchestrate(nodes_dict, duration)
     return
