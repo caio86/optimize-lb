@@ -1,8 +1,7 @@
 import argparse
-import math
+import struct
 from collections import defaultdict
 import pulp
-from scapy.all import rdpcap, wrpcap, IP, TCP, UDP
 
 # ==============================================================================
 # 1. PARÂMETROS DO EXPERIMENTO
@@ -44,47 +43,107 @@ def obter_fator_capacidade(t: int, duracao: int) -> tuple[float, float]:
     return 1.00, 1.00
 
 
-def extrair_5_tupla(pkt) -> tuple:
+# O pcap é lido em fluxo (sem rdpcap): com milhões de pacotes, os objetos do Scapy
+# não cabem na RAM. Os cabeçalhos são decodificados direto dos bytes.
+ETH_IPV4 = 0x0800
+ETH_VLAN = (0x8100, 0x88A8)
+PROTO_TCP, PROTO_UDP = 6, 17
+
+
+def ler_pcap(pcap_path: str):
+    """
+    Gera (cabecalho_registro, dados, ts) para cada pacote de um pcap clássico.
+    Também devolve, na primeira iteração, o cabeçalho global do arquivo.
+    """
+    with open(pcap_path, "rb") as f:
+        cab_global = f.read(24)
+        if len(cab_global) < 24:
+            raise ValueError(f"O arquivo {pcap_path} está vazio.")
+        magic = cab_global[:4]
+        if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1"):
+            endian = "<"
+        elif magic in (b"\xa1\xb2\xc3\xd4", b"\xa1\xb2\x3c\x4d"):
+            endian = ">"
+        else:
+            raise ValueError(f"{pcap_path} não é um pcap clássico (pcapng não é suportado).")
+        divisor = 1e9 if magic in (b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d") else 1e6
+        fmt_reg = struct.Struct(endian + "IIII")
+
+        yield cab_global
+        while True:
+            cab_reg = f.read(16)
+            if len(cab_reg) < 16:
+                return
+            ts_sec, ts_frac, caplen, _ = fmt_reg.unpack(cab_reg)
+            dados = f.read(caplen)
+            if len(dados) < caplen:
+                return  # registro truncado no fim do arquivo
+            yield cab_reg, dados, ts_sec + ts_frac / divisor
+
+
+def offset_ipv4(dados: bytes):
+    """Retorna o offset do cabeçalho IPv4 no quadro Ethernet, ou None se não for IPv4."""
+    off = 12
+    if len(dados) < off + 2:
+        return None
+    eth_type = int.from_bytes(dados[off:off + 2], "big")
+    while eth_type in ETH_VLAN and len(dados) >= off + 6:
+        off += 4
+        eth_type = int.from_bytes(dados[off:off + 2], "big")
+    off += 2
+    if eth_type != ETH_IPV4 or len(dados) < off + 20:
+        return None
+    return off
+
+
+def extrair_5_tupla(dados: bytes, ip_off: int) -> tuple:
     """Identifica o fluxo k pela 5-tupla (IP_src, IP_dst, Port_src, Port_dst, Proto)."""
-    ip = pkt[IP]
-    proto = ip.proto
+    ihl = (dados[ip_off] & 0x0F) * 4
+    proto = dados[ip_off + 9]
+    src = dados[ip_off + 12:ip_off + 16]
+    dst = dados[ip_off + 16:ip_off + 20]
     sport, dport = 0, 0
 
-    if pkt.haslayer(TCP):
-        sport = pkt[TCP].sport
-        dport = pkt[TCP].dport
-    elif pkt.haslayer(UDP):
-        sport = pkt[UDP].sport
-        dport = pkt[UDP].dport
+    # Só o primeiro fragmento carrega as portas
+    frag_off = int.from_bytes(dados[ip_off + 6:ip_off + 8], "big") & 0x1FFF
+    l4 = ip_off + ihl
+    if proto in (PROTO_TCP, PROTO_UDP) and frag_off == 0 and len(dados) >= l4 + 4:
+        sport, dport = struct.unpack_from("!HH", dados, l4)
 
-    return (ip.src, ip.dst, sport, dport, proto)
+    return (".".join(map(str, src)), ".".join(map(str, dst)), sport, dport, proto)
 
 
 # ==============================================================================
 # 2. LEITURA DO .PCAP E EXTRAÇÃO DA MATRIZ DE DEMANDA d_{k,t}
 # ==============================================================================
 def carregar_demandas(pcap_path: str, duracao: int):
-    pacotes = rdpcap(pcap_path)
-    if not pacotes:
-        raise ValueError(f"O arquivo {pcap_path} está vazio.")
+    leitor = ler_pcap(pcap_path)
+    next(leitor)  # cabeçalho global
 
-    t0 = float(pacotes[0].time)
+    t0 = None
+    total_pacotes = 0
     bytes_por_fluxo_t = defaultdict(int)
     fluxos_unicos = set()
     max_t = duracao
 
-    for pkt in pacotes:
-        if not pkt.haslayer(IP):
+    for _, dados, ts in leitor:
+        total_pacotes += 1
+        if t0 is None:
+            t0 = ts
+        ip_off = offset_ipv4(dados)
+        if ip_off is None:
             continue
 
-        rel_t = max(0.0, float(pkt.time) - t0)
-        t = int(math.floor(rel_t)) + 1
+        t = int(max(0.0, ts - t0)) + 1
         max_t = max(max_t, t)
 
-        fluxo = extrair_5_tupla(pkt)
+        fluxo = extrair_5_tupla(dados, ip_off)
         fluxos_unicos.add(fluxo)
-        # Usa len(pkt) para contabilizar o tamanho total do quadro na taxa do enlace
-        bytes_por_fluxo_t[(fluxo, t)] += len(pkt)
+        # Usa o tamanho capturado do quadro para contabilizar a taxa do enlace
+        bytes_por_fluxo_t[(fluxo, t)] += len(dados)
+
+    if t0 is None:
+        raise ValueError(f"O arquivo {pcap_path} não tem pacotes.")
 
     lista_fluxos = sorted(list(fluxos_unicos))
     T = list(range(1, max_t + 1))
@@ -96,7 +155,7 @@ def carregar_demandas(pcap_path: str, duracao: int):
             bits = bytes_por_fluxo_t[(fluxo, t)] * 8.0
             demanda_mbps[(k_idx, t)] = bits / 1_000_000.0
 
-    return pacotes, t0, lista_fluxos, T, demanda_mbps
+    return total_pacotes, t0, lista_fluxos, T, demanda_mbps
 
 
 # ==============================================================================
@@ -206,29 +265,40 @@ def resolver_mcfp(lista_fluxos: list, T: list[int], demanda_mbps: dict, duracao:
 # ==============================================================================
 # 4. REESCRITA DO .PCAP COM MARCAÇÃO DSCP PARA TCPREPLAY
 # ==============================================================================
-def gerar_pcap_marcado(pacotes, t0: float, tabela_rotas: dict, output_path: str):
-    pacotes_saida = []
+def checksum_ipv4(cabecalho: bytes) -> int:
+    soma = sum(struct.unpack(f"!{len(cabecalho) // 2}H", cabecalho))
+    while soma >> 16:
+        soma = (soma & 0xFFFF) + (soma >> 16)
+    return ~soma & 0xFFFF
 
-    for pkt in pacotes:
-        pkt_mod = pkt.copy()
-        if pkt_mod.haslayer(IP):
-            rel_t = max(0.0, float(pkt_mod.time) - t0)
-            t = int(math.floor(rel_t)) + 1
-            fluxo = extrair_5_tupla(pkt_mod)
 
-            caminho = tabela_rotas.get((fluxo, t), 2)
-            dscp = DSCP_CIMA if caminho == 1 else DSCP_BAIXO
+def gerar_pcap_marcado(input_path: str, t0: float, tabela_rotas: dict, output_path: str):
+    leitor = ler_pcap(input_path)
+    with open(output_path, "wb") as saida:
+        # Mantém o cabeçalho global e os cabeçalhos de registro originais (timestamps intactos)
+        saida.write(next(leitor))
+        for cab_reg, dados, ts in leitor:
+            ip_off = offset_ipv4(dados)
+            if ip_off is not None:
+                t = int(max(0.0, ts - t0)) + 1
+                fluxo = extrair_5_tupla(dados, ip_off)
 
-            # Preserva os 2 bits menos significativos (ECN) e grava o DSCP nos 6 bits superiores
-            ecn = pkt_mod[IP].tos & 0x03
-            pkt_mod[IP].tos = (dscp << 2) | ecn
+                caminho = tabela_rotas.get((fluxo, t), 2)
+                dscp = DSCP_CIMA if caminho == 1 else DSCP_BAIXO
 
-            # Remove o checksum IPv4 antigo para que o Scapy o recalcule automaticamente
-            del pkt_mod[IP].chksum
+                # Preserva os 2 bits menos significativos (ECN) e grava o DSCP nos 6 bits superiores
+                pkt = bytearray(dados)
+                pkt[ip_off + 1] = (dscp << 2) | (pkt[ip_off + 1] & 0x03)
 
-        pacotes_saida.append(pkt_mod)
+                # Recalcula o checksum IPv4 sobre o cabeçalho com o campo zerado
+                ihl = (pkt[ip_off] & 0x0F) * 4
+                pkt[ip_off + 10:ip_off + 12] = b"\x00\x00"
+                struct.pack_into("!H", pkt, ip_off + 10, checksum_ipv4(bytes(pkt[ip_off:ip_off + ihl])))
+                dados = pkt
 
-    wrpcap(output_path, pacotes_saida)
+            saida.write(cab_reg)
+            saida.write(dados)
+
     print(f"\nArquivo marcado salvo com sucesso em: {output_path}")
 
 
@@ -240,9 +310,9 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--output", default=OUTPUT_PCAP, help="pcap marcado de saída")
     args = parser.parse_args()
 
-    pacotes, t0, fluxos, T, demandas = carregar_demandas(args.input, args.duracao)
-    print(f"Total de pacotes lidos: {len(pacotes)} | Fluxos distintos (K): {len(fluxos)}")
+    total_pacotes, t0, fluxos, T, demandas = carregar_demandas(args.input, args.duracao)
+    print(f"Total de pacotes lidos: {total_pacotes} | Fluxos distintos (K): {len(fluxos)}")
     if len(T) > args.duracao + 1:
         print(f"AVISO: a captura tem {len(T)} s, mais que a duração informada ({args.duracao} s).")
     rotas = resolver_mcfp(fluxos, T, demandas, args.duracao)
-    gerar_pcap_marcado(pacotes, t0, rotas, args.output)
+    gerar_pcap_marcado(args.input, t0, rotas, args.output)
